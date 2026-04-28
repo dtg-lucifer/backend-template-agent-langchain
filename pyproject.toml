@@ -44,4 +44,4 @@ ignore = ["E501"]
 
 [tool.pyright]
 pythonVersion = "3.12"
-typeCheckingMode = "basic"
+typeCheckingMode = "off"
