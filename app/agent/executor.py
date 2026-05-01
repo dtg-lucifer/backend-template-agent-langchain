@@ -16,6 +16,11 @@ Iteration limit
 AGENT_MAX_ITERATIONS (default: 5) prevents infinite tool-call loops.
 Increase it if your agent needs to chain many tools in a single turn.
 Decrease it to reduce latency and cost for simpler use cases.
+
+Streaming
+---------
+Use build_agent_executor() + astream_events() for token-by-token streaming.
+See app/api/routes/stream.py for the SSE streaming endpoint.
 """
 
 from langchain.agents import create_openai_tools_agent, AgentExecutor
@@ -29,21 +34,26 @@ from app.agent.tools import build_tools
 from app.services.backend_client import BackendClient
 
 
-def build_agent_executor(client: BackendClient, system_prompt: str) -> AgentExecutor:
+def build_agent_executor(
+    client: BackendClient,
+    system_prompt: str,
+    streaming: bool = False,
+) -> AgentExecutor:
     """
     Builds a fresh AgentExecutor for a single request.
 
     Args:
         client:        BackendClient bound to the current user's token
         system_prompt: The fully assembled system prompt (with context injected)
+        streaming:     If True, enables token-by-token streaming via astream_events
     """
-    llm = get_chat_llm(temperature=0.3)
+    llm = get_chat_llm(temperature=0.3, streaming=streaming)
     tools = build_tools(client)
 
     # Prompt structure:
-    #   [system]          ← your system prompt with injected context
-    #   [chat_history]    ← rolling conversation history from Redis
-    #   [human]           ← current user message
+    #   [system]           ← your system prompt with injected context
+    #   [chat_history]     ← rolling conversation history from Redis
+    #   [human]            ← current user message
     #   [agent_scratchpad] ← LangChain internal tool call reasoning
     prompt = ChatPromptTemplate.from_messages([
         ("system", system_prompt),
@@ -75,7 +85,8 @@ async def run_agent(
     Runs the agent for a single user message.
     Returns the agent's final text response.
 
-    Raises AgentRunError if the agent fails after all retries.
+    For streaming responses, use build_agent_executor(streaming=True)
+    and call executor.astream_events() directly.
     """
     executor = build_agent_executor(client, system_prompt)
 
@@ -85,11 +96,16 @@ async def run_agent(
         history_length=len(chat_history),
     )
 
-    result = await executor.ainvoke({
-        "input": user_message,
-        "chat_history": chat_history,
-    })
+    try:
+        result = await executor.ainvoke({
+            "input": user_message,
+            "chat_history": chat_history,
+        })
 
-    output = result.get("output", "I'm sorry, I couldn't generate a response.")
-    logger.debug("Agent run completed", output_preview=output[:100])
-    return output
+        output = result.get("output", "I'm sorry, I couldn't generate a response.")
+        logger.debug("Agent run completed", output_preview=output[:100])
+        return output
+
+    except Exception as e:
+        logger.error("Agent run failed", error=str(e))
+        raise

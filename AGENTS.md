@@ -105,6 +105,7 @@ Frontend / Client
 | `backend_client.py` | All HTTP calls to the backend service. Add a named method for each endpoint you need. | **Every time you need to call a new backend endpoint** |
 | `context_builder.py` | Fetches user context in parallel before each agent run. Returns a dict passed to `build_system_prompt()`. | **Every time you add a new context data point** |
 | `chat_history.py` | Redis rolling chat history. `load_history()`, `save_message()`, `clear_history()`. | Never |
+| `memory_service.py` | Long-term memory summarization. Auto-triggered at 16 messages. Stores 30-day Redis summary. | Never |
 
 ### `app/agent/` — LangChain agent layer
 
@@ -124,7 +125,8 @@ Frontend / Client
 | File | Purpose | When to edit |
 |---|---|---|
 | `router.py` | Mounts all sub-routers at `/api/v1`. | Adding a new route module |
-| `routes/chat.py` | Chat endpoints: POST/GET/DELETE `/api/v1/chat`. | Changing chat endpoint behavior |
+| `routes/chat.py` | Chat endpoints: POST/GET/DELETE `/api/v1/chat`, POST `/api/v1/chat/stream`. | Changing chat endpoint behavior |
+| `routes/memory.py` | Memory endpoints: POST/GET/DELETE `/api/v1/memory`. | Never |
 
 ### `app/schemas/` — Pydantic models
 
@@ -136,39 +138,40 @@ Frontend / Client
 
 ## 4. LLM Models
 
-### Provider selection logic
+### Provider selection
+
+All tasks use **OpenRouter**. `OPENROUTER_API_KEY` is the only required API key.
 
 ```python
-# In app/core/config.py
-@property
-def use_gemini(self) -> bool:
-    return self.is_development and bool(self.gemini_api_key)
+# In app/core/llm_factory.py
+from app.core.llm_factory import get_chat_llm, get_plan_llm, get_reasoning_llm
+
+llm = get_chat_llm()       # chat agent (tool calling) → OPENROUTER_REASONING_MODEL
+llm = get_plan_llm()       # structured JSON → OPENROUTER_GENERAL_MODEL
+llm = get_reasoning_llm()  # deep analysis → OPENROUTER_REASONING_MODEL
 ```
 
-| Condition | Provider | Chat model | Structured model |
+| Task | Function | Model env var | Default |
 |---|---|---|---|
-| `APP_ENV=development` AND `GEMINI_API_KEY` set | Gemini | `gemini-2.0-flash` | `gemini-2.0-flash` |
-| Otherwise | OpenAI | `gpt-4o-mini` | `gpt-4o` |
+| Chat agent (tool calling) | `get_chat_llm()` | `OPENROUTER_REASONING_MODEL` | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` |
+| Structured JSON generation | `get_plan_llm()` | `OPENROUTER_GENERAL_MODEL` | `openai/gpt-4o-mini` |
+| Deep reasoning / evaluation | `get_reasoning_llm()` | `OPENROUTER_REASONING_MODEL` | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` |
+| Vision (multimodal) | `get_vision_llm()` | `OPENROUTER_REASONING_MODEL` | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` |
 
-### Two LLM functions
+### Why OpenRouter for the chat agent?
 
-```python
-from app.core.llm_factory import get_chat_llm, get_structured_llm
+`create_openai_tools_agent` requires OpenAI's function-calling format. `ChatGoogleGenerativeAI` uses Google's own tool format — the agent executor crashes trying to parse Gemini's tool response as OpenAI format. OpenRouter is OpenAI-API-compatible and works correctly.
 
-# For the agent executor — supports tool calling
-llm = get_chat_llm(temperature=0.3)
+### Why two models?
 
-# For structured JSON generation — JSON mode enforced
-llm = get_structured_llm(temperature=0.2)
-```
+- **Reasoning model** — handles tool calling, analysis, and anything requiring deep reasoning. Free tier available.
+- **General model** — handles structured JSON output where you need reliable formatting (GPT-4o-mini is very good at JSON mode).
+
+### Fallback chain
+
+If `OPENROUTER_API_KEY` is not set, the factory raises `RuntimeError` at call time with a clear message. Gemini and OpenAI keys are kept as optional fallbacks for non-agent tasks only.
 
 **Rule: Never import `ChatOpenAI` or `ChatGoogleGenerativeAI` directly in business logic. Always use the factory.**
-
-### Gemini quirks
-
-- Does not support the `system` role natively → `convert_system_message_to_human=True` is set automatically
-- JSON mode uses `response_mime_type: "application/json"` instead of OpenAI's `response_format`
-- Tool calling works via the OpenAI tools API format (LangChain handles the translation)
 
 ---
 
@@ -326,16 +329,25 @@ All config lives in `app/core/config.py`. Access via `from app.core.config impor
 settings.app_port           # int — server port
 settings.app_env            # str — "development" | "production"
 settings.is_development     # bool — computed property
-settings.use_gemini         # bool — computed property
 settings.log_level          # str — "debug" | "info" | "warning" | "error"
 
-settings.openai_api_key     # str
-settings.openai_model       # str — for structured JSON
-settings.openai_chat_model  # str — for chat agent
+# OpenRouter (primary)
+settings.openrouter_api_key           # str
+settings.openrouter_reasoning_model   # str — chat, evaluation, vision
+settings.openrouter_general_model     # str — structured JSON, plan generation
+settings.has_openrouter               # bool — computed property
 
+# OpenAI (optional fallback)
+settings.openai_api_key     # str
+settings.openai_model       # str
+settings.openai_chat_model  # str
+settings.has_openai         # bool — computed property
+
+# Gemini (optional fallback)
 settings.gemini_api_key     # str
 settings.gemini_model       # str
 settings.gemini_chat_model  # str
+settings.has_gemini         # bool — computed property
 
 settings.backend_base_url   # str — your backend service URL
 settings.redis_url          # str
@@ -352,6 +364,7 @@ settings.chat_history_limit    # int — rolling window size
 | Key pattern | Purpose | Owner |
 |---|---|---|
 | `chat_history:{user_id}` | Rolling chat history list | `chat_history.py` |
+| `memory:{user_id}` | Long-term memory summary (30-day TTL) | `memory_service.py` |
 
 If you share Redis with your backend service, use distinct prefixes to avoid collisions.
 
@@ -440,6 +453,8 @@ The `.venv` is created by `uv sync --no-dev` on the server. Never commit `.venv`
 | ❌ Don't | ✅ Do instead |
 |---|---|
 | Import `ChatOpenAI` directly | Use `get_chat_llm()` from `llm_factory.py` |
+| Import `ChatGoogleGenerativeAI` directly | Use `get_plan_llm()` from `llm_factory.py` |
+| Use Gemini for the chat agent | Use OpenRouter — Gemini breaks `create_openai_tools_agent` |
 | Verify JWTs in this service | Forward the token; let the backend verify |
 | Write to a database from this service | Call the backend API to write data |
 | Use `print()` for logging | Use `logger.info()` / `logger.error()` |
@@ -447,7 +462,7 @@ The `.venv` is created by `uv sync --no-dev` on the server. Never commit `.venv`
 | Read `os.environ` directly | Use `settings.your_var` from `config.py` |
 | Share state between requests | Each request gets its own `BackendClient` and `AgentExecutor` |
 | Put business logic in `core/` | `core/` is infrastructure only |
-| Hardcode model names | Use `settings.openai_model` / `settings.gemini_model` |
+| Hardcode model names | Use `settings.openrouter_reasoning_model` etc. |
 
 ---
 

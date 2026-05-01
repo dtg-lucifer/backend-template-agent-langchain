@@ -1,24 +1,24 @@
 """
-LLM Factory — returns the right LangChain chat model based on environment.
+LLM Factory — task-specific model routing via OpenRouter.
 
-  Development  →  Google Gemini  (free tier, fast iteration)
-  Production   →  OpenAI GPT-4o  (higher quality, credit-based)
+All tasks use OpenRouter (OpenAI-API-compatible).
+OPENROUTER_API_KEY is the only required API key.
 
-Usage
------
-    from app.core.llm_factory import get_chat_llm, get_structured_llm
+  get_chat_llm()       → OPENROUTER_REASONING_MODEL  (chat agent, tool calling)
+  get_plan_llm()       → OPENROUTER_GENERAL_MODEL    (structured JSON generation)
+  get_reasoning_llm()  → OPENROUTER_REASONING_MODEL  (deep analysis, evaluation)
+  get_vision_llm()     → OPENROUTER_REASONING_MODEL  (multimodal vision)
 
-    # For the agent executor (tool calling)
-    llm = get_chat_llm(temperature=0.3)
-
-    # For structured JSON generation (no tool loop)
-    llm = get_structured_llm(temperature=0.2)
+Why OpenRouter for the chat agent?
+  create_openai_tools_agent requires OpenAI's function-calling format.
+  Gemini uses a different tool format — the agent executor crashes.
+  OpenRouter is OpenAI-API-compatible and works correctly.
 
 Rules
 -----
 - NEVER import ChatOpenAI or ChatGoogleGenerativeAI directly in business logic.
 - Always go through this factory so the provider switch is automatic.
-- json_mode=True enforces JSON output — use for plan/analysis generation.
+- get_plan_llm() is for structured JSON — use for any fixed-schema output.
 """
 
 from langchain_core.language_models import BaseChatModel
@@ -26,63 +26,83 @@ from app.core.config import settings
 from app.core.logger import logger
 
 
-def get_chat_llm(temperature: float = 0.3) -> BaseChatModel:
+# ─── Public task-specific factories ──────────────────────────────────────────
+
+def get_chat_llm(temperature: float = 0.3, streaming: bool = False) -> BaseChatModel:
     """
-    Returns the chat LLM used by the agent executor.
-    Supports tool calling (function calling API).
+    Chat agent — tool calling, conversational responses.
+    Uses the reasoning model for deep context understanding + tool use.
+
+    MUST use an OpenAI-compatible model because the agent executor uses
+    create_openai_tools_agent which requires OpenAI function-calling format.
     """
-    if settings.use_gemini:
-        return _gemini_llm(settings.gemini_chat_model, temperature)
-    return _openai_llm(settings.openai_chat_model, temperature)
+    _require_openrouter()
+    return _openrouter(settings.openrouter_reasoning_model, temperature, streaming=streaming)
 
 
+def get_plan_llm(temperature: float = 0.2) -> BaseChatModel:
+    """
+    Structured JSON generation — plan creation, analysis, summarization.
+    Uses the general model (GPT-4o class) for reliable structured output.
+    """
+    _require_openrouter()
+    return _openrouter(settings.openrouter_general_model, temperature)
+
+
+def get_reasoning_llm(temperature: float = 0.1) -> BaseChatModel:
+    """
+    Deep reasoning — evaluation, complex multi-step analysis.
+    Uses the reasoning model explicitly.
+    """
+    _require_openrouter()
+    return _openrouter(settings.openrouter_reasoning_model, temperature)
+
+
+def get_vision_llm() -> BaseChatModel:
+    """
+    Vision — multimodal image analysis.
+    Uses the reasoning model (must support vision inputs).
+    Note: For direct multimodal calls, use the openai SDK with base_url set to
+    OpenRouter instead of this LangChain wrapper.
+    """
+    _require_openrouter()
+    return _openrouter(settings.openrouter_reasoning_model, temperature=0.1)
+
+
+# Legacy alias — kept for backward compatibility
 def get_structured_llm(temperature: float = 0.2) -> BaseChatModel:
+    """Alias for get_plan_llm(). Use get_plan_llm() in new code."""
+    return get_plan_llm(temperature)
+
+
+# ─── Private helpers ──────────────────────────────────────────────────────────
+
+def _require_openrouter() -> None:
+    if not settings.has_openrouter:
+        raise RuntimeError(
+            "OPENROUTER_API_KEY is not set. "
+            "All LLM tasks require OpenRouter. "
+            "Add OPENROUTER_API_KEY to your .env file."
+        )
+
+
+def _openrouter(model: str, temperature: float, streaming: bool = False) -> BaseChatModel:
     """
-    Returns the LLM for structured JSON generation.
-    JSON mode is enforced — the model MUST return valid JSON.
-    Use this for plan generation, analysis, and any fixed-schema output.
+    OpenRouter via the OpenAI-compatible API.
+    Uses ChatOpenAI with base_url pointing at OpenRouter.
+    Sends required HTTP-Referer and X-Title headers.
     """
-    if settings.use_gemini:
-        return _gemini_llm(settings.gemini_model, temperature, json_mode=True)
-    return _openai_llm(settings.openai_model, temperature, json_mode=True)
-
-
-# ─── Private builders ─────────────────────────────────────────────────────────
-
-def _openai_llm(model: str, temperature: float, json_mode: bool = False) -> BaseChatModel:
     from langchain_openai import ChatOpenAI
 
-    kwargs: dict = dict(
+    logger.debug("LLM: OpenRouter", model=model, streaming=streaming)
+    return ChatOpenAI(
         model=model,
         temperature=temperature,
-        api_key=settings.openai_api_key,
+        api_key=settings.openrouter_api_key,
+        base_url="https://openrouter.ai/api/v1",
+        streaming=streaming,
+        default_headers={
+            "HTTP-Referer": "https://your-app.com",   # update to your app URL
+            "X-Title": "Agent API",                   # update to your app name
+        },
     )
-    if json_mode:
-        kwargs["model_kwargs"] = {"response_format": {"type": "json_object"}}
-
-    logger.debug("Using OpenAI LLM", model=model, json_mode=json_mode)
-    return ChatOpenAI(**kwargs)
-
-
-def _gemini_llm(model: str, temperature: float, json_mode: bool = False) -> BaseChatModel:
-    try:
-        from langchain_google_genai import ChatGoogleGenerativeAI
-    except ImportError as e:
-        raise ImportError(
-            "langchain-google-genai is required for Gemini support. "
-            "Run: uv add langchain-google-genai"
-        ) from e
-
-    kwargs: dict = dict(
-        model=model,
-        temperature=temperature,
-        google_api_key=settings.gemini_api_key,
-        # Gemini doesn't support the system role natively — convert to human
-        convert_system_message_to_human=True,
-    )
-    if json_mode:
-        # Gemini JSON mode via response_mime_type
-        kwargs["generation_config"] = {"response_mime_type": "application/json"}
-
-    logger.debug("Using Gemini LLM", model=model, json_mode=json_mode)
-    return ChatGoogleGenerativeAI(**kwargs)

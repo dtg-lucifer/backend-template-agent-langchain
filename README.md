@@ -1,25 +1,21 @@
 # Backend Agent LangChain Template
 
 > **Production-grade agentic API template**  
-> FastAPI · LangChain · Gemini (dev) / OpenAI (prod) · Redis · uv · PM2
+> FastAPI · LangChain · OpenRouter · Redis · uv · PM2
 
 Clone this, rename things, add your tools, ship.
 
 ---
 
-## What This Is
-
-A fully wired, production-ready template for building an **agentic API** — a backend service where an LLM can reason, call tools, and take actions on behalf of authenticated users.
-
-Built from a real production system. Every pattern here has been battle-tested.
-
-### What's included out of the box
+## What's Included
 
 - **FastAPI** app with lifespan, CORS, and exception handlers
-- **LangChain AgentExecutor** with tool calling (OpenAI tools API)
-- **LLM provider abstraction** — Gemini in dev (free), OpenAI in prod (one env var switch)
-- **Bearer token forwarding** — the agent never verifies JWTs; it forwards the token to your backend on every call
-- **Parallel context fetching** — `asyncio.gather` fires all backend calls concurrently before each agent run
+- **LangChain AgentExecutor** with tool calling (OpenAI tools API format)
+- **OpenRouter** as the LLM provider — one API key, access to any model
+- **Long-term memory** — auto-summarizes old chat history into a persistent Redis summary
+- **SSE streaming** — token-by-token responses via `POST /api/v1/chat/stream`
+- **Bearer token forwarding** — the agent never verifies JWTs; forwards to your backend
+- **Parallel context fetching** — `asyncio.gather` fires all backend calls concurrently
 - **Redis rolling chat history** — per-user, configurable window size
 - **Structured logging** — JSON in production, pretty-printed in development (structlog)
 - **Pydantic settings** — all config from `.env`, validated at startup
@@ -54,11 +50,8 @@ cp .env.example .env
 Edit `.env` — at minimum set:
 
 ```env
-# Development: use Gemini (free)
-GEMINI_API_KEY=your-gemini-key
-
-# Production: use OpenAI
-OPENAI_API_KEY=sk-proj-...
+# Required — all LLM tasks use OpenRouter
+OPENROUTER_API_KEY=sk-or-...
 
 # Your backend service URL
 BACKEND_BASE_URL=http://localhost:3000
@@ -99,7 +92,7 @@ The server starts on `http://localhost:8000`.
 │   │
 │   ├── core/                    # Infrastructure — shared by everything
 │   │   ├── config.py            # Pydantic settings (reads .env)
-│   │   ├── llm_factory.py       # LLM abstraction: get_chat_llm() / get_structured_llm()
+│   │   ├── llm_factory.py       # LLM routing: get_chat_llm() / get_plan_llm() / get_reasoning_llm()
 │   │   ├── auth.py              # Bearer token extraction FastAPI dependency
 │   │   ├── redis_client.py      # Async Redis singleton
 │   │   ├── exceptions.py        # Custom exceptions + FastAPI handlers
@@ -108,16 +101,18 @@ The server starts on `http://localhost:8000`.
 │   ├── api/
 │   │   ├── router.py            # Root router — mounts all sub-routers at /api/v1
 │   │   └── routes/
-│   │       └── chat.py          # POST/GET/DELETE /api/v1/chat
+│   │       ├── chat.py          # POST/GET/DELETE /api/v1/chat + POST /api/v1/chat/stream
+│   │       └── memory.py        # POST/GET/DELETE /api/v1/memory
 │   │
 │   ├── agent/
-│   │   ├── executor.py          # AgentExecutor builder + run_agent()
+│   │   ├── executor.py          # AgentExecutor builder + run_agent() + streaming support
 │   │   └── tools.py             # LangChain tools — ADD YOUR TOOLS HERE
 │   │
 │   ├── services/
 │   │   ├── backend_client.py    # Async httpx wrapper — ADD YOUR BACKEND METHODS HERE
 │   │   ├── context_builder.py   # Parallel context fetcher — ADD YOUR FETCHES HERE
-│   │   └── chat_history.py      # Redis rolling chat history
+│   │   ├── chat_history.py      # Redis rolling chat history
+│   │   └── memory_service.py    # Long-term memory summarization (auto at 16 messages)
 │   │
 │   ├── prompts/
 │   │   └── system_prompt.py     # Dynamic system prompt builder — CUSTOMIZE THIS
@@ -175,15 +170,17 @@ return {
 
 ### Step 3 — Build the system prompt (`app/prompts/system_prompt.py`)
 
-Format the context into a clear, structured system prompt:
+Format the context into a clear, structured system prompt. The `memory` parameter is injected automatically — include it in your prompt:
 
 ```python
-def build_system_prompt(ctx: dict[str, Any]) -> str:
+def build_system_prompt(ctx: dict[str, Any], memory: str | None = None) -> str:
     user = ctx.get("user", {})
     orders = ctx.get("recent_orders", [])
 
-    return f"""You are a helpful shopping assistant for {user.get('name')}.
+    memory_section = f"\nPAST CONTEXT:\n{memory}\n" if memory else ""
 
+    return f"""You are a helpful shopping assistant for {user.get('name')}.
+{memory_section}
 RECENT ORDERS:
 {_format_orders(orders)}
 
@@ -230,9 +227,13 @@ All endpoints are prefixed with `/api/v1`.
 | Method | Path | Description | Auth |
 |---|---|---|---|
 | `GET` | `/health` | Health check | None |
-| `POST` | `/api/v1/chat` | Send message to agent, get response | Bearer |
+| `POST` | `/api/v1/chat` | Send message to agent, get full response | Bearer |
 | `GET` | `/api/v1/chat/history` | Get rolling chat history from Redis | Bearer |
-| `DELETE` | `/api/v1/chat/history` | Clear chat history | Bearer |
+| `DELETE` | `/api/v1/chat/history` | Clear chat history + long-term memory | Bearer |
+| `POST` | `/api/v1/chat/stream` | SSE streaming — token-by-token response | Bearer |
+| `POST` | `/api/v1/memory/summarize` | Manually trigger memory summarization | Bearer |
+| `GET` | `/api/v1/memory` | Get current long-term memory summary | Bearer |
+| `DELETE` | `/api/v1/memory` | Clear long-term memory | Bearer |
 
 ### POST /api/v1/chat
 
@@ -254,23 +255,56 @@ Response:
 }
 ```
 
+### POST /api/v1/chat/stream (SSE)
+
+```javascript
+const response = await fetch('http://localhost:8000/api/v1/chat/stream', {
+  method: 'POST',
+  headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ message: 'Hello' }),
+});
+
+const reader = response.body.getReader();
+const decoder = new TextDecoder();
+let buffer = '';
+
+while (true) {
+  const { done, value } = await reader.read();
+  if (done) break;
+  buffer += decoder.decode(value, { stream: true });
+  const lines = buffer.split('\n\n');
+  buffer = lines.pop() || '';
+  for (const line of lines) {
+    if (!line.startsWith('data: ')) continue;
+    const data = line.slice(6);
+    if (data === '[DONE]') return;
+    const { token } = JSON.parse(data);
+    appendToUI(token);
+  }
+}
+```
+
 ---
 
 ## LLM Provider Strategy
 
-| Environment | Provider | Model | Why |
-|---|---|---|---|
-| `development` | Google Gemini | `gemini-2.0-flash` | Free tier, fast iteration |
-| `production` | OpenAI | `gpt-4o` | Higher quality, credit-based |
+All tasks use **OpenRouter**. `OPENROUTER_API_KEY` is the only required API key.
 
-The switch is automatic based on `APP_ENV` and which API key is set.
+| Task | Function | Model env var | Default |
+|---|---|---|---|
+| Chat agent (tool calling) | `get_chat_llm()` | `OPENROUTER_REASONING_MODEL` | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` |
+| Structured JSON generation | `get_plan_llm()` | `OPENROUTER_GENERAL_MODEL` | `openai/gpt-4o-mini` |
+| Deep reasoning / evaluation | `get_reasoning_llm()` | `OPENROUTER_REASONING_MODEL` | same as above |
+
+**Why OpenRouter for the chat agent?** `create_openai_tools_agent` requires OpenAI's function-calling format. Gemini uses a different tool format — the agent executor crashes. OpenRouter is OpenAI-API-compatible.
 
 ```python
 # In your code — never import ChatOpenAI or ChatGoogleGenerativeAI directly
-from app.core.llm_factory import get_chat_llm, get_structured_llm
+from app.core.llm_factory import get_chat_llm, get_plan_llm, get_reasoning_llm
 
-llm = get_chat_llm()          # for the agent (tool calling)
-llm = get_structured_llm()    # for JSON generation (no tool loop)
+llm = get_chat_llm()       # for the agent (tool calling)
+llm = get_plan_llm()       # for JSON generation (no tool loop)
+llm = get_reasoning_llm()  # for deep analysis
 ```
 
 ---
@@ -282,12 +316,11 @@ llm = get_structured_llm()    # for JSON generation (no tool loop)
 | `APP_PORT` | `8000` | Port to listen on |
 | `APP_ENV` | `development` | `development` or `production` |
 | `LOG_LEVEL` | `debug` | `debug`, `info`, `warning`, `error` |
-| `OPENAI_API_KEY` | — | Required in production |
-| `OPENAI_MODEL` | `gpt-4o` | Model for structured JSON generation |
-| `OPENAI_CHAT_MODEL` | `gpt-4o-mini` | Model for chat agent |
-| `GEMINI_API_KEY` | — | Required in development |
-| `GEMINI_MODEL` | `gemini-2.0-flash` | Gemini model for JSON generation |
-| `GEMINI_CHAT_MODEL` | `gemini-2.0-flash` | Gemini model for chat |
+| `OPENROUTER_API_KEY` | — | **Required** — all LLM tasks use OpenRouter |
+| `OPENROUTER_REASONING_MODEL` | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` | Chat agent, evaluation, vision |
+| `OPENROUTER_GENERAL_MODEL` | `openai/gpt-4o-mini` | Structured JSON, plan generation |
+| `OPENAI_API_KEY` | — | Optional fallback |
+| `GEMINI_API_KEY` | — | Optional fallback |
 | `BACKEND_BASE_URL` | `http://localhost:3000` | Your backend service URL |
 | `REDIS_URL` | `redis://localhost:6379` | Redis connection string |
 | `AI_CACHE_TTL` | `300` | Cache TTL in seconds |

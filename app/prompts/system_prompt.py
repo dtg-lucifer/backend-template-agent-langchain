@@ -2,9 +2,8 @@
 System prompt builder for the chat agent.
 
 The system prompt is assembled dynamically on every request from the
-user's live context (fetched in context_builder.py). This means the
-agent always has up-to-date information without needing to call tools
-for basic facts about the user.
+user's live context (fetched in context_builder.py) and optional
+long-term memory (from memory_service.py).
 
 How to extend
 -------------
@@ -19,17 +18,19 @@ Prompt design principles
 - Tell the agent exactly when to use tools vs answer directly.
 - Include safety guardrails relevant to your domain.
 - Keep the prompt focused — every line costs tokens.
+- Memory section is injected only when a summary exists.
 """
 
 from typing import Any
 
 
-def build_system_prompt(ctx: dict[str, Any]) -> str:
+def build_system_prompt(ctx: dict[str, Any], memory: str | None = None) -> str:
     """
-    Builds the full system prompt from the user context dict.
+    Builds the full system prompt from the user context dict and optional memory.
 
     Args:
-        ctx: The dict returned by build_user_context()
+        ctx:    The dict returned by build_user_context()
+        memory: Optional long-term memory summary from memory_service.get_memory()
 
     Returns:
         A string system prompt ready to pass to the AgentExecutor.
@@ -45,6 +46,16 @@ def build_system_prompt(ctx: dict[str, Any]) -> str:
     # orders = ctx.get("recent_orders", [])
     # order_summary = _format_orders(orders) if orders else "No recent orders."
 
+    # Build memory section — only included when a summary exists
+    memory_section = ""
+    if memory:
+        memory_section = f"""
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+LONG-TERM MEMORY (from past conversations)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+{memory}
+"""
+
     return f"""You are a helpful AI assistant for {user_name}.
 
 You are professional, concise, and accurate. You only answer questions
@@ -55,7 +66,7 @@ CURRENT USER
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Name:  {user_name}
 Email: {user_email or "Not provided"}
-
+{memory_section}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 TODO: ADD YOUR DOMAIN CONTEXT SECTIONS HERE
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

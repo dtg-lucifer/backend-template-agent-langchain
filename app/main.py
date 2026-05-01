@@ -32,7 +32,9 @@ async def lifespan(app: FastAPI):
         env=settings.app_env,
         port=settings.app_port,
         backend=settings.backend_base_url,
-        llm="gemini" if settings.use_gemini else "openai",
+        llm="openrouter" if settings.has_openrouter else ("gemini" if settings.has_gemini else "openai"),
+        reasoning_model=settings.openrouter_reasoning_model if settings.has_openrouter else "n/a",
+        general_model=settings.openrouter_general_model if settings.has_openrouter else "n/a",
     )
 
     # Warm up Redis connection on startup
@@ -47,7 +49,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Agent API",
-    description="Production-grade LangChain agentic API — FastAPI + LangChain + Gemini/OpenAI + Redis",
+    description="Production-grade LangChain agentic API — FastAPI + LangChain + OpenRouter + Redis",
     version="1.0.0",
     lifespan=lifespan,
     # Disable docs in production — enable only in development
@@ -79,5 +81,5 @@ async def health():
         "status": "ok",
         "service": "agent-api",
         "env": settings.app_env,
-        "llm": "gemini" if settings.use_gemini else "openai",
+        "llm": "openrouter" if settings.has_openrouter else ("gemini" if settings.has_gemini else "openai"),
     }
